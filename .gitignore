@@ -1,0 +1,6 @@
+.env
+output/
+sent_log.csv
+__pycache__/
+profile.json
+streamlit_secrets.txt

@@ -1,0 +1,17 @@
+Data Analyst - Growth Analytics (Acme Retail, Bengaluru)
+
+We are looking for a Data Analyst to own funnel and conversion analytics for our consumer app.
+
+Responsibilities
+- Analyse the user funnel (acquisition, activation, retention) using SQL and Python (Pandas).
+- Design and run A/B tests; partner with Product and Engineering on experiment readouts.
+- Build and automate dashboards in Tableau or Power BI; own weekly KPI tracking and MIS reporting.
+- Perform root cause analysis on metric movements and present findings to business stakeholders.
+- Work with Snowflake or BigQuery and Looker for self-serve reporting.
+
+Requirements
+- 3+ years in analytics at a product or e-commerce company.
+- Strong SQL (window functions, CTEs) and Excel; Python for analysis.
+- Statistics: hypothesis testing and regression.
+- Excellent stakeholder management and communication.
+- Nice to have: Airflow, dbt.
