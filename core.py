@@ -9,7 +9,7 @@ BASE = Path(__file__).parent
 load_dotenv(BASE / ".env")
 OUT = BASE / "output"
 LOG = BASE / "sent_log.csv"
-P = json.loads(os.getenv("PROFILE_JSON") or (BASE / "profile.json").read_text(encoding="utf-8"))  # cloud: PROFILE_JSON secret
+P = json.loads(base64.b64decode(os.environ["PROFILE_B64"]).decode("utf-8") if os.getenv("PROFILE_B64") else (BASE / "profile.json").read_text(encoding="utf-8"))  # cloud: PROFILE_B64 secret
 SIGNATURE = f"{P['name']}\n{P['phone']}\n{P['linkedin']}"
 PROFILE_NUMS = set(re.findall(r"\d+(?:\.\d+)?", json.dumps(P)))
 
