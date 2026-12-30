@@ -36,6 +36,8 @@ SUMMARIES = {
 HAVE = ["sql", "python", "pandas", "excel", "power bi", "tableau", "dax", "google sheets", "funnel", "a/b", "root cause", "kpi", "mis",
         "forecasting", "stakeholder", "dashboard", "leadsquared", "google merchant center", "sla", "tat", "automation", "window functions",
         "power query", "reporting", "cte"]
+HOOKS = [("funnel", "funnel analytics"), ("a/b", "A/B testing"), ("sql", "SQL"), ("python", "Python"), ("tableau", "Tableau"), ("power bi", "Power BI"),
+         ("mis", "MIS reporting"), ("root cause", "root cause analysis"), ("stakeholder", "stakeholder management"), ("kpi", "KPI tracking")]
 KNOWN_OTHER = ["looker", "snowflake", "bigquery", "redshift", "spark", "hadoop", "airflow", "dbt", "sas", "alteryx", "qlik", "databricks", "aws",
                "gcp", "azure", "machine learning", "statistics", "regression", "hypothesis testing", "causal inference", "java", "scala", "jira",
                "sap", "git", "etl", "r programming", "mixpanel", "amplitude", "clevertap", "metabase", "superset", "presto", "hive"]
@@ -88,6 +90,38 @@ def claude(system, content, tool):
     return next(b.input for b in r.content if b.type == "tool_use")
 
 
+def provider():
+    return "Gemini" if os.getenv("GEMINI_API_KEY") else "Claude" if os.getenv("ANTHROPIC_API_KEY") else "none (use manual mode or Dry run)"
+
+
+def gemini_json(system, user_text, images=()):
+    import requests
+    parts = [{"inline_data": {"mime_type": m, "data": base64.b64encode(b).decode()}} for m, b in images] + [{"text": user_text}]
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                      headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, timeout=120,
+                      json={"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}],
+                            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4}})
+    if r.status_code != 200: raise RuntimeError(f"Gemini error {r.status_code}: {r.text[:300]}")
+    return json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+
+
+def _json_spec(tool):
+    keys = ", ".join(tool["input_schema"]["properties"])
+    return (f"Reply with ONLY one JSON object (no markdown, no commentary) with keys: {keys}. "
+            'skills = list of strings; experience = list of {"company": str, "bullets": [str]}; match_pct = integer; other keys = string or list of strings.')
+
+
+def _need(out, tool):
+    miss = [k for k in tool["input_schema"]["required"] if k not in out]
+    if miss: raise ValueError(f"Reply is missing keys: {', '.join(miss)}")
+    return out
+
+
+def _no_key():
+    raise RuntimeError("No GEMINI_API_KEY or ANTHROPIC_API_KEY set. Add one, or use manual mode / Dry run.")
+
+
 def _tool(extra_props, extra_req):
     s = {"type": "string"}; ls = {"type": "array", "items": s}
     props = {"summary": s, "skills": ls,
@@ -116,8 +150,11 @@ PROFILE:
 def _jd_system():
     return RULES + f"""
 Also produce: company and role (from the JD; use the given ones if provided), match_pct (honest 0-100), ats_keywords (top 10 from JD), keywords_matched (those the candidate truly has), gaps (JD skills the candidate lacks).
-email_subject; email_body max 105 words, specific to the JD, greeting "Hi <recruiter name or Hiring Team>,", NO signature (added later); linkedin_dm under 300 characters; referral_dm under 400 characters. No emojis, no "I hope this finds you well".
-add_if_true = exactly 3 questions asking for a metric missing from a bullet, each starting "Add if true:"."""
+email_subject: role + one proof point, e.g. "Data Analyst | funnel analytics across 200M+ users | <name>".
+email_body (max 105 words, NO signature, it is added later): greeting "Hi <recruiter name or Hiring Team>,"; paragraph 1 = one sentence naming the role and a specific hook taken from the JD (its core problem or top requirement); paragraph 2 = two sentences proving fit with the 1-2 most relevant PROFILE metrics (exact numbers, with employer) mapped to the JD's requirements; paragraph 3 = one line: resume attached, happy to do a 15-minute call. Confident, warm, concrete. Banned: "I hope this finds you well", "I am writing to apply", "passionate", "team player", "excited to".
+linkedin_dm (under 300 characters): open with something specific about the role or team, one proof metric, a soft ask for a quick chat. No "I applied" filler.
+referral_dm (under 400 characters): role + company (+ job ID if in the JD), one-line fit with a metric, make it easy ("happy to send my resume and a 3-line blurb"), thank them.
+Use only facts in PROFILE or the JD; never invent anything about the company. No emojis. add_if_true = exactly 3 questions asking for a metric missing from a bullet, each starting "Add if true:"."""
 
 
 def _jd_user(jd_text, meta):
@@ -132,24 +169,26 @@ def claude_jd(jd_text, images, meta):
 
 def manual_prompt(jd_text, meta):
     """Prompt to paste into free claude.ai (no API key needed)."""
-    keys = ", ".join(JD_TOOL["input_schema"]["properties"])
-    return (_jd_system() + f"\n\nReply with ONLY one JSON object (no markdown, no commentary) with keys: {keys}. "
-            'skills = list of strings; experience = list of {"company": str, "bullets": [str]}; match_pct = integer; other keys = string or list of strings.\n\n'
-            + _jd_user(jd_text, meta))
+    return _jd_system() + "\n\n" + _json_spec(JD_TOOL) + "\n\n" + _jd_user(jd_text, meta)
+
+
+def ai_jd(jd_text, images, meta):
+    if os.getenv("GEMINI_API_KEY"):
+        return _need(gemini_json(_jd_system() + "\n\n" + _json_spec(JD_TOOL), _jd_user(jd_text, meta), images), JD_TOOL)
+    return claude_jd(jd_text, images, meta) if os.getenv("ANTHROPIC_API_KEY") else _no_key()
 
 
 def parse_pasted(txt):
     i, j = txt.find("{"), txt.rfind("}")
     if i < 0 or j < 0: raise ValueError("No JSON found in pasted reply")
-    out = json.loads(txt[i:j + 1])
-    miss = [k for k in JD_TOOL["input_schema"]["required"] if k not in out]
-    if miss: raise ValueError(f"Reply is missing keys: {', '.join(miss)}")
-    return out
+    return _need(json.loads(txt[i:j + 1]), JD_TOOL)
 
 
-def claude_daily(angle):
+def ai_daily(angle):
     sysmsg = RULES + f"\nNo JD. Produce a general Data Analyst resume leading with the angle: {angle[0]}. Re-word the summary, reorder skills and bullets to lead with that angle; facts identical."
-    return claude(sysmsg, [{"type": "text", "text": "Generate."}], DAILY_TOOL)
+    if os.getenv("GEMINI_API_KEY"):
+        return _need(gemini_json(sysmsg + "\n\n" + _json_spec(DAILY_TOOL), "Generate."), DAILY_TOOL)
+    return claude(sysmsg, [{"type": "text", "text": "Generate."}], DAILY_TOOL) if os.getenv("ANTHROPIC_API_KEY") else _no_key()
 
 
 # ---------- resume assembly ----------
@@ -195,18 +234,37 @@ def from_llm(out):
 
 
 def to_text(r):
-    L = [P["name"], f"{P['location']} | {P['email']} | {P['phone']} | {P['linkedin']}", "", "SUMMARY", r["summary"], "", "CORE SKILLS"]
-    L += [f"{g}: {', '.join(i)}" for g, i in r["skills"]] + ["", "EXPERIENCE"]
+    L = [P["name"], f"{P['location']} | {P['email']} | {P['phone']} | {P['linkedin']}", "", "SUMMARY", r["summary"], "", "SKILLS"]
+    L += [f"{g}: {', '.join(skill_items(i, g))}" for g, i in r["skills"]] + ["", "EXPERIENCE"]
     for j in r["experience"]:
         co = j["company"] + (f" ({j['unit']})" if j.get("unit") else "")
-        L += [f"{j['title']}, {co} | {j['location']} | {j['dates']}"] + [f"- {_arrows(b)}" for b in j["bullets"]] + [""]
+        L += [f"{j['title']}, {co} – {j['location']}    {j['dates']}"]
+        for h, bl in groups(j):
+            L += ([h] if h else []) + [f"• {b}" for b in bl]
+        L += [""]
     e = P["education"][0]
-    L += ["EDUCATION", f"{e['degree']} | {e['school']} | {e['dates']} | Score: {e['score']}"]
+    L += ["EDUCATION", f"{e['degree']} – {e['school']}    {e['dates']}", f"Score: {e['score']}"]
     return "\n".join(L)
 
 
 def _arrows(t):
-    return t.replace(" → ", " > ")
+    return t  # keep the original arrows, as in the master resume
+
+
+STORE = ("storefront", "banner", "placement", "pages", "ctr", "plato", "euclid", "reduced manual", "bounce")
+
+
+def groups(j):
+    """Flipkart bullets are shown under the same two sub-headings as the master resume."""
+    if j["company"] != "Flipkart": return [(None, j["bullets"])]
+    st_ = [b for b in j["bullets"] if any(k in b.lower() for k in STORE)]
+    inf = [b for b in j["bullets"] if b not in st_]
+    return [(h, g) for h, g in (("Influencer & Brand Marketing", inf), ("Storefront & Merchandising", st_)) if g]
+
+
+def skill_items(items, group=""):
+    if group == "Data & BI": return list(items)
+    return [it if i == 0 or it == "Leadsquared" or not it[1:2].islower() else it[0].lower() + it[1:] for i, it in enumerate(items)]
 
 
 def check(text, label="text"):
@@ -244,23 +302,34 @@ def dry_jd(jd_text, meta):
     matched = [k for k in HAVE if _has(k, low)]
     gaps = [k for k in KNOWN_OTHER if _has(k, low)]
     co, role = meta.get("company") or "the company", meta.get("role") or "Data Analyst"
-    terms = [k for k in matched]
+    terms = list(matched)
+    name = meta.get("recruiter") or "Hiring Team"
+    m = set(matched)
+    hook = " and ".join([d for k, d in HOOKS if k in m][:2]) or "analytics and reporting"
+    if m & {"funnel", "a/b"} or not m & {"mis", "automation", "reporting", "power bi", "tableau", "dashboard"}:
+        proof = ("Flipkart Growth", "track funnel conversion and drop-offs across 200M+ users with SQL and Pandas", "funnel analytics across 200M+ users")
+    elif m & {"mis", "automation", "reporting"}:
+        proof = ("Flipkart Growth", "automated daily, weekly and monthly MIS with SQL, Pandas and Excel, freeing 30%+ analyst bandwidth", "MIS automation freeing 30%+ analyst bandwidth")
+    elif m & {"power bi", "tableau", "dashboard"} and not m & {"funnel", "a/b"}:
+        proof = ("LawSikho", "built Power BI and Tableau funnel dashboards, cutting executive reporting prep time by 40%", "BI dashboards cutting reporting prep by 40%")
+    else:
+        proof = ("Flipkart Growth", "track funnel conversion and drop-offs across 200M+ users with SQL and Pandas", "funnel analytics across 200M+ users")
     out = {"company": co, "role": role, "match_pct": round(100 * len(matched) / max(1, len(matched) + len(gaps))),
            "ats_keywords": (matched + gaps)[:10], "keywords_matched": matched, "gaps": gaps,
            "summary": SUMMARIES["best"],
            "skills": [s for _, items in order_skills(terms) for s in items],
            "experience": [{"company": j["company"], "bullets": pick_bullets(j, "best", jd_text)} for j in P["experience"]],
-           "email_subject": f"Application: {role} - {P['name']}",
-           "email_body": f"Hi {meta.get('recruiter') or 'Hiring Team'},\n\nI am applying for the {role} role at {co}. I have 4+ years in funnel analytics, MIS reporting and stakeholder management; at Flipkart Growth I track funnel conversion and drop-offs across 200M+ users using SQL, Pandas and Excel. My resume is attached. Happy to share more details.",
-           "linkedin_dm": f"Hi {meta.get('recruiter') or 'there'}, I applied for the {role} role at {co}. 4+ yrs in funnel analytics (SQL, Pandas), currently Flipkart Growth. Resume sent by email. Happy to connect!",
-           "referral_dm": f"Hi, I'm a Data Analyst at Flipkart Growth (4+ yrs; SQL, Pandas, Power BI). I'm applying for {role} at {co} and my profile fits well. Could you refer me or pass my resume to the hiring team? Happy to share my resume and details.",
+           "email_subject": f"{role} | {proof[2]} | {P['name']}",
+           "email_body": f"Hi {name},\n\n{role} at {co} caught my eye: the focus on {hook} is what I work on every day.\n\nAt {proof[0]}, I {proof[1]}. My profile and resume are attached.\n\nHappy to walk you through my work on a quick 15-minute call this week.",
+           "linkedin_dm": f"Hi {meta.get('recruiter') or 'there'}, the {role} role at {co} lines up with my work: I {proof[1]} ({proof[0]}). Would love a quick chat if you're still hiring.",
+           "referral_dm": f"Hi, I'm a Data Analyst at Flipkart Growth (4+ yrs). I'm applying for {role} at {co}. Recent work: I {proof[1]} ({proof[0]}). Could you refer me or pass my resume to the hiring team? Happy to send my resume and a 3-line blurb. Thanks!",
            "add_if_true": ["Add if true: CTR/retention lift (%) from the Flipkart storefront changes?", "Add if true: number of A/B tests run or supported, and best lift?",
                            "Add if true: reports automated and hours saved per week behind the 30%+ bandwidth figure?"]}
     return out
 
 
 def generate_jd(jd_text, images, meta, dry=False, pasted=None):
-    out = parse_pasted(pasted) if pasted else dry_jd(jd_text, meta) if dry else claude_jd(jd_text, images, meta)
+    out = parse_pasted(pasted) if pasted else dry_jd(jd_text, meta) if dry else ai_jd(jd_text, images, meta)
     return _finish(out, meta, dry)
 
 
@@ -271,7 +340,7 @@ def generate_daily(day=None, dry=False):
         order = order_skills(angle[2])
         r = build_resume(SUMMARIES[angle[1]], order, {j["company"]: pick_bullets(j, angle[1]) for j in P["experience"]})
     else:
-        r = from_llm(claude_daily(angle))
+        r = from_llm(ai_daily(angle))
         r["skills"] = order_skills(angle[2], [s for _, i in r["skills"] for s in i])
     return angle, r, check(to_text(r).split("EDUCATION")[0].split("SUMMARY", 1)[1], "resume")
 
@@ -288,41 +357,65 @@ def _soffice(args):
 
 def _docx(r, path, margin):
     from docx import Document
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
+    from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Inches, Pt
     d = Document(); s = d.sections[0]
     s.page_width, s.page_height = Inches(8.27), Inches(11.69)
-    s.left_margin = s.right_margin = Inches(margin + 0.1); s.top_margin = s.bottom_margin = Inches(margin)
+    s.left_margin = s.right_margin = Inches(0.5); s.top_margin = s.bottom_margin = Inches(margin)
+    width = 8.27 - 1.0
     for st in (d.styles["Normal"], d.styles["List Bullet"]):
         st.font.name = "Calibri"; st.font.size = Pt(10)
         st.element.rPr.rFonts.set(qn("w:eastAsia"), "Calibri")
         st.paragraph_format.space_after = Pt(0); st.paragraph_format.space_before = Pt(0); st.paragraph_format.line_spacing = 1.0
 
-    def para(text="", bold_prefix="", bold=False, size=None, style=None, align=None, before=0):
-        p = d.add_paragraph(style=style); p.paragraph_format.space_before = Pt(before)
-        if align: p.alignment = align
-        for t, b in ((bold_prefix, True), (text, bold)):
-            if t:
-                run = p.add_run(t); run.bold = b
-                if size: run.font.size = Pt(size)
-        return p
+    def run(p, t, bold=False, italic=False, size=None):
+        x = p.add_run(t); x.bold, x.italic = bold, italic
+        if size: x.font.size = Pt(size)
 
-    def head(t): para(t, bold=True, before=6)
+    def link(p, text, url):
+        rid = p.part.relate_to(url, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", is_external=True)
+        h = OxmlElement("w:hyperlink"); h.set(qn("r:id"), rid)
+        rr = OxmlElement("w:r"); pr = OxmlElement("w:rPr")
+        c = OxmlElement("w:color"); c.set(qn("w:val"), "0563C1"); u = OxmlElement("w:u"); u.set(qn("w:val"), "single")
+        pr.append(c); pr.append(u); rr.append(pr)
+        t = OxmlElement("w:t"); t.text = text; t.set(qn("xml:space"), "preserve"); rr.append(t); h.append(rr); p._p.append(h)
 
-    para(P["name"], bold=True, size=14, align=WD_ALIGN_PARAGRAPH.CENTER)
-    para(f"{P['location']} | {P['email']} | {P['phone']} | {P['linkedin']}", align=WD_ALIGN_PARAGRAPH.CENTER)
-    head("SUMMARY"); para(r["summary"])
-    head("CORE SKILLS")
-    for g, items in r["skills"]: para(", ".join(items), bold_prefix=f"{g}: ")
+    def head(t):
+        p = d.add_paragraph()
+        pPr = p._p.get_or_add_pPr(); bd = OxmlElement("w:pBdr"); bt = OxmlElement("w:bottom")
+        for k, v in (("val", "single"), ("sz", "6"), ("space", "1"), ("color", "000000")): bt.set(qn("w:" + k), v)
+        bd.append(bt); pPr.append(bd)
+        p.paragraph_format.space_before = Pt(6); p.paragraph_format.space_after = Pt(3)
+        run(p, t, bold=True, size=10.5)
+
+    def line(left_bold, right=""):
+        p = d.add_paragraph(); p.paragraph_format.space_before = Pt(3); p.paragraph_format.space_after = Pt(1)
+        p.paragraph_format.tab_stops.add_tab_stop(Inches(width), WD_TAB_ALIGNMENT.RIGHT)
+        run(p, left_bold, bold=True)
+        if right: run(p, "\t" + right)
+
+    p = d.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER; run(p, P["name"].upper(), bold=True, size=14)
+    p = d.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run(p, f"{P['location']} | "); link(p, P["email"], "mailto:" + P["email"]); run(p, f" | {P['phone']} | ")
+    link(p, P["linkedin"], "https://" + P["linkedin"])
+    head("SUMMARY"); d.add_paragraph(r["summary"])
+    head("SKILLS")
+    for g, items in r["skills"]:
+        p = d.add_paragraph(); run(p, f"{g}: ", bold=True); run(p, ", ".join(skill_items(items, g)))
     head("EXPERIENCE")
     for j in r["experience"]:
         co = j["company"] + (f" ({j['unit']})" if j.get("unit") else "")
-        para(f"{j['title']}, {co} | {j['location']} | {j['dates']}", bold=True, before=3)
-        for b in j["bullets"]:
-            p = para(_arrows(b), style="List Bullet"); p.paragraph_format.left_indent = Inches(0.22); p.paragraph_format.first_line_indent = Inches(-0.17)
+        line(f"{j['title']}, {co} – {j['location']}", j["dates"])
+        for h, bl in groups(j):
+            if h:
+                p = d.add_paragraph(); p.paragraph_format.space_before = Pt(1); run(p, h, bold=True, italic=True)
+            for b in bl:
+                p = d.add_paragraph(style="List Bullet"); p.paragraph_format.left_indent = Inches(0.25); p.paragraph_format.first_line_indent = Inches(-0.17)
+                p.add_run(b)
     e = P["education"][0]
-    head("EDUCATION"); para(f"{e['degree']} | {e['school']} | {e['dates']} | Score: {e['score']}")
+    head("EDUCATION"); line(f"{e['degree']} – {e['school']}", e["dates"]); d.add_paragraph(f"Score: {e['score']}")
     d.save(path)
 
 
@@ -332,7 +425,7 @@ def render(r, stem, dated_copy=None):
     OUT.mkdir(exist_ok=True)
     docx, pdf = OUT / f"{stem}.docx", OUT / f"{stem}.pdf"
     pages = 0
-    for m in (0.6, 0.5, 0.45, 0.4, 0.35):
+    for m in (0.5, 0.45, 0.4, 0.35):
         _docx(r, docx, m); _soffice(["--convert-to", "pdf", "--outdir", str(OUT), str(docx)])
         pages = len(PdfReader(pdf).pages)
         if pages == 1: break
