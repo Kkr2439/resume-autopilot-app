@@ -97,7 +97,7 @@ def provider():
 def gemini_json(system, user_text, images=()):
     import requests
     parts = [{"inline_data": {"mime_type": m, "data": base64.b64encode(b).decode()}} for m, b in images] + [{"text": user_text}]
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                       headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, timeout=120,
                       json={"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}],
@@ -269,6 +269,7 @@ def skill_items(items, group=""):
 
 def check(text, label="text"):
     """Flag numbers not present in profile."""
+    text = re.sub(r"\d+-(?:minute|min|line|lines|word)", "", text)  # call length / blurb size, not claims
     bad = sorted(set(re.findall(r"\d+(?:\.\d+)?", text)) - PROFILE_NUMS)
     return [f"{label}: number(s) not in profile.json: {', '.join(bad)}"] if bad else []
 
